@@ -32,6 +32,17 @@
 - **Windows:** Double-click **`1-Click-Root.bat`** (or run `python root_stb.py --dry-run` to preview safely).
 - **macOS / Linux:** Run **`./1-Click-Root.sh`** (or `python3 root_stb.py`).
 
+## Step-by-Step Scripts (Run One Step at a Time)
+
+If you prefer to run each stage individually instead of 1-Click:
+
+| Step | Windows | macOS / Linux | CLI Equivalent | What It Does |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Backup** | `Step-1-Backup.bat` | `./Step-1-Backup.sh` | `python root_stb.py --step backup` | Dumps `boot`, `env`, `dtbo`, `vbmeta`, `bootloader` + `sha256sums.txt` into `backups/` |
+| **2. Unlock BL** | `Step-2-Unlock-Bootloader.bat` | `./Step-2-Unlock-Bootloader.sh` | `python root_stb.py --step unlock` | Patches `env`, flashes it, verifies CRC32, and guides the cold power-plug reboot |
+| **3. Patch Boot** | `Step-3-Patch-Boot.bat` | `./Step-3-Patch-Boot.sh` | `python root_stb.py --step patch-boot` | Patches `boot_stock.img` with Magisk (`boot_patch.sh`), verifies `ANDROID!`, and flashes `boot` |
+| **4. Install Magisk** | `Step-4-Install-Magisk.bat` | `./Step-4-Install-Magisk.sh` | `python root_stb.py --step install-magisk` | Installs `Magisk-v31.1.apk` and reboots the STB |
+
 ### What the Tool Does Automatically
 1. **STB Listing & Network Scan:** Lists all connected ADB devices, or lets you scan your local `/24` subnet for port `5555` / enter your STB IP manually.
 2. **Pre-Flight Check:** Confirms `armeabi-v7a`, `franklin`, and `ro.crypto.state=unsupported` (warns if encrypted).

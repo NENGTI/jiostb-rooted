@@ -410,12 +410,36 @@ def patch_and_flash_magisk(serial: str, boot_img: str, backup_dir: str, dry_run:
         adb(serial, "push", patched_local, "/data/local/tmp/magisk_work/boot_magisk.img")
         root_shell(serial, "dd if=/data/local/tmp/magisk_work/boot_magisk.img of=/dev/block/by-name/boot bs=4096 conv=fsync && sync")
         adb_shell(serial, "rm -rf /data/local/tmp/magisk_work", check=False)
+        ok("Flashed boot_magisk.img to /dev/block/by-name/boot.")
 
-        info("Installing Magisk-v31.1.apk ...")
-        adb(serial, "install", "-r", os.path.join(LIB_DIR, "Magisk-v31.1.apk"))
-        ok("Rebooting STB into Magisk-rooted system ...")
-        adb(serial, "reboot", check=False)
-        print("\n[+] Done! After reboot, open Magisk -> Settings -> enable Zygisk & DenyList, and set Superuser to Prompt.")
+
+def install_magisk_app(serial: str, dry_run: bool) -> None:
+    banner("STEP 7: Install Magisk v31.1 & Reboot")
+    if dry_run:
+        ok("Dry-run: would install Magisk-v31.1.apk and reboot STB.")
+        return
+    info("Installing Magisk-v31.1.apk ...")
+    adb(serial, "install", "-r", os.path.join(LIB_DIR, "Magisk-v31.1.apk"))
+    ok("Rebooting STB into Magisk-rooted system ...")
+    adb(serial, "reboot", check=False)
+    print("\n[+] Done! After reboot, open Magisk -> Settings -> enable Zygisk & DenyList, and set Superuser to Prompt.")
+
+
+def find_latest_backup_dir(model: str, required_file: str | None = None) -> str | None:
+    if not os.path.isdir(BACKUPS_ROOT):
+        return None
+    candidates = sorted(
+        (
+            os.path.join(BACKUPS_ROOT, d)
+            for d in os.listdir(BACKUPS_ROOT)
+            if d.startswith(f"{model}_") and os.path.isdir(os.path.join(BACKUPS_ROOT, d))
+        ),
+        reverse=True,
+    )
+    for path in candidates:
+        if required_file is None or os.path.isfile(os.path.join(path, required_file)):
+            return path
+    return None
 
 
 def run_self_test(sample_env: str | None) -> None:
@@ -441,6 +465,12 @@ def run_self_test(sample_env: str | None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="jiostb-rooted: 1-Click Jio STB Root, Unlock & Magisk Tool")
     parser.add_argument("--target", help="ADB serial or IP[:port] (optional; opens interactive listing if omitted)")
+    parser.add_argument(
+        "--step",
+        choices=["all", "backup", "unlock", "patch-boot", "install-magisk"],
+        default="all",
+        help="Run all steps (default) or a single step: backup, unlock, patch-boot, install-magisk",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Simulate all steps without modifying the STB")
     parser.add_argument("--self-test", action="store_true", help="Run offline self-test (no STB needed)")
     parser.add_argument("--sample-env", help="Optional stock env binary for --self-test")
@@ -455,12 +485,37 @@ def main() -> None:
     verify_device_safety(dev, args.dry_run)
 
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_dir = os.path.join(BACKUPS_ROOT, f"{dev['model']}_{ts}")
+    new_backup_dir = os.path.join(BACKUPS_ROOT, f"{dev['model']}_{ts}")
 
-    deploy_tr069_root(dev["serial"], args.dry_run)
-    boot_img, env_bin = backup_partitions(dev["serial"], backup_dir, args.dry_run)
-    serial = unlock_bootloader(dev["serial"], env_bin, backup_dir, args.dry_run)
-    patch_and_flash_magisk(serial, boot_img, backup_dir, args.dry_run)
+    if args.step == "all":
+        deploy_tr069_root(dev["serial"], args.dry_run)
+        boot_img, env_bin = backup_partitions(dev["serial"], new_backup_dir, args.dry_run)
+        serial = unlock_bootloader(dev["serial"], env_bin, new_backup_dir, args.dry_run)
+        patch_and_flash_magisk(serial, boot_img, new_backup_dir, args.dry_run)
+        install_magisk_app(serial, args.dry_run)
+    elif args.step == "backup":
+        deploy_tr069_root(dev["serial"], args.dry_run)
+        backup_partitions(dev["serial"], new_backup_dir, args.dry_run)
+    elif args.step == "unlock":
+        deploy_tr069_root(dev["serial"], args.dry_run)
+        bdir = find_latest_backup_dir(dev["model"], "env_stock.bin") or new_backup_dir
+        env_bin = os.path.join(bdir, "env_stock.bin")
+        if not os.path.isfile(env_bin) and not args.dry_run:
+            _, env_bin = backup_partitions(dev["serial"], bdir, dry_run=False)
+        elif not os.path.isfile(env_bin):
+            info(f"Dry-run: would dump env_stock.bin into {bdir} first.")
+        unlock_bootloader(dev["serial"], env_bin, bdir, args.dry_run)
+    elif args.step == "patch-boot":
+        bdir = find_latest_backup_dir(dev["model"], "boot_stock.img") or new_backup_dir
+        boot_img = os.path.join(bdir, "boot_stock.img")
+        if not os.path.isfile(boot_img) and not args.dry_run:
+            deploy_tr069_root(dev["serial"], dry_run=False)
+            boot_img, _ = backup_partitions(dev["serial"], bdir, dry_run=False)
+        elif not os.path.isfile(boot_img):
+            info(f"Dry-run: would dump boot_stock.img into {bdir} first.")
+        patch_and_flash_magisk(dev["serial"], boot_img, bdir, args.dry_run)
+    elif args.step == "install-magisk":
+        install_magisk_app(dev["serial"], args.dry_run)
 
 
 if __name__ == "__main__":
