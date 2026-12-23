@@ -82,7 +82,14 @@ def sha256_file(path: str) -> str:
 
 
 def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, check=check)
+    except subprocess.CalledProcessError as e:
+        if e.stdout:
+            print(e.stdout.strip())
+        if e.stderr:
+            print(f"[!] stderr: {e.stderr.strip()}")
+        raise
 
 
 def adb(serial: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -271,22 +278,33 @@ def deploy_tr069_root(serial: str, dry_run: bool) -> None:
     ok(f"Temporary root shell active: {out}")
 
 
+def get_partition_geometry(serial: str, part: str) -> tuple[int, int]:
+    start_raw = root_shell(serial, f"cat /sys/class/block/{part}/start")
+    size_raw = root_shell(serial, f"cat /sys/class/block/{part}/size")
+    start_digits = "".join(c for c in start_raw if c.isdigit())
+    size_digits = "".join(c for c in size_raw if c.isdigit())
+    if not start_digits or not size_digits:
+        die(f"Cannot read sector geometry for partition '{part}' (start='{start_raw}', size='{size_raw}').")
+    return int(start_digits), int(size_digits)
+
+
 def backup_partitions(serial: str, backup_dir: str, dry_run: bool) -> tuple[str, str]:
     banner("STEP 4: Backup Stock Partitions (boot, env, dtbo, vbmeta, bootloader)")
     os.makedirs(backup_dir, exist_ok=True)
     parts = ["boot", "env", "dtbo", "vbmeta", "bootloader"]
     sums = []
     if dry_run:
-        ok(f"Dry-run: would dump {parts} to {backup_dir} and verify ANDROID! + env CRC32.")
+        ok(f"Dry-run: would dump {parts} from /dev/block/mmcblk0 via /sdcard/ to {backup_dir} and verify ANDROID! + env CRC32.")
         return os.path.join(backup_dir, "boot_stock.img"), os.path.join(backup_dir, "env_stock.bin")
 
     for part in parts:
         ext = "bin" if part in ("env", "bootloader") else "img"
         out_file = os.path.join(backup_dir, f"{part}_stock.{ext}")
-        info(f"Dumping /dev/block/by-name/{part} -> {os.path.basename(out_file)} ...")
-        root_shell(serial, f"dd if=/dev/block/by-name/{part} of=/data/local/tmp/{part}_stock.{ext} bs=4096 2>/dev/null && chmod 644 /data/local/tmp/{part}_stock.{ext}")
-        adb(serial, "pull", f"/data/local/tmp/{part}_stock.{ext}", out_file)
-        adb_shell(serial, f"rm -f /data/local/tmp/{part}_stock.{ext}", check=False)
+        start, size = get_partition_geometry(serial, part)
+        info(f"Dumping {part} (start={start}, size={size} sectors) -> {os.path.basename(out_file)} ...")
+        root_shell(serial, f"dd if=/dev/block/mmcblk0 of=/sdcard/{part}_stock.{ext} bs=512 skip={start} count={size}")
+        adb(serial, "pull", f"/sdcard/{part}_stock.{ext}", out_file)
+        adb_shell(serial, f"rm -f /sdcard/{part}_stock.{ext}", check=False)
         digest = sha256_file(out_file)
         sums.append(f"{digest}  {os.path.basename(out_file)}")
         ok(f"  {os.path.basename(out_file)} ({os.path.getsize(out_file)} bytes) SHA256={digest[:16]}...")
@@ -321,16 +339,17 @@ def unlock_bootloader(serial: str, env_bin: str, backup_dir: str, dry_run: bool)
     run([sys.executable, os.path.join(LIB_DIR, "envpatch.py"), "unlock", env_bin, env_unlocked])
     run([sys.executable, os.path.join(LIB_DIR, "envpatch.py"), "verify", env_unlocked])
 
-    if input("Ready to write unlocked env to /dev/block/by-name/env? Type YES: ").strip() != "YES":
+    if input("Ready to write unlocked env to /dev/block/mmcblk0 (env)? Type YES: ").strip() != "YES":
         die("Aborted before writing env.")
 
-    adb(serial, "push", env_unlocked, "/data/local/tmp/env_unlocked.bin")
-    root_shell(serial, "dd if=/data/local/tmp/env_unlocked.bin of=/dev/block/by-name/env bs=4096 conv=notrunc,fsync && sync")
-    adb_shell(serial, "rm -f /data/local/tmp/env_unlocked.bin", check=False)
+    env_start, _ = get_partition_geometry(serial, "env")
+    adb(serial, "push", env_unlocked, "/sdcard/env_unlocked.bin")
+    root_shell(serial, f"dd if=/sdcard/env_unlocked.bin of=/dev/block/mmcblk0 bs=512 seek={env_start} conv=notrunc && sync")
+    adb_shell(serial, "rm -f /sdcard/env_unlocked.bin", check=False)
 
-    root_shell(serial, "dd if=/dev/block/by-name/env of=/data/local/tmp/env_verify.bin bs=4096 count=32 && chmod 644 /data/local/tmp/env_verify.bin")
-    adb(serial, "pull", "/data/local/tmp/env_verify.bin", env_verify)
-    adb_shell(serial, "rm -f /data/local/tmp/env_verify.bin", check=False)
+    root_shell(serial, f"dd if=/dev/block/mmcblk0 of=/sdcard/env_verify.bin bs=512 skip={env_start} count=256")
+    adb(serial, "pull", "/sdcard/env_verify.bin", env_verify)
+    adb_shell(serial, "rm -f /sdcard/env_verify.bin", check=False)
     run([sys.executable, os.path.join(LIB_DIR, "envpatch.py"), "verify", env_verify])
     ok("Unlocked env written and CRC32 readback verified!")
 
@@ -392,7 +411,7 @@ def patch_and_flash_magisk(serial: str, boot_img: str, backup_dir: str, dry_run:
         adb(serial, "push", boot_img, "/data/local/tmp/magisk_work/boot_stock.img")
 
         info("Patching boot_stock.img on STB via boot_patch.sh ...")
-        root_shell(serial, "cd /data/local/tmp/magisk_work/kit && chmod 755 * && cp /data/local/tmp/magisk_work/boot_stock.img ./boot.img && KEEPVERITY=true KEEPFORCEENCRYPT=false sh boot_patch.sh boot.img")
+        adb_shell(serial, "cd /data/local/tmp/magisk_work/kit && chmod 755 * && cp /data/local/tmp/magisk_work/boot_stock.img ./boot.img && BOOTMODE=true KEEPVERITY=true KEEPFORCEENCRYPT=false sh boot_patch.sh boot.img")
 
         patched_local = os.path.join(backup_dir, "boot_magisk.img")
         adb(serial, "pull", "/data/local/tmp/magisk_work/kit/new-boot.img", patched_local)
@@ -404,13 +423,15 @@ def patch_and_flash_magisk(serial: str, boot_img: str, backup_dir: str, dry_run:
                 die("Patched boot_magisk.img missing ANDROID! header!")
         ok(f"Verified boot_magisk.img ({os.path.getsize(patched_local)} bytes, SHA256={sha256_file(patched_local)[:16]}...)")
 
-        if input("Flash boot_magisk.img to /dev/block/by-name/boot now? Type YES: ").strip() != "YES":
+        if input("Flash boot_magisk.img to /dev/block/mmcblk0 (boot) now? Type YES: ").strip() != "YES":
             die("Aborted before flashing boot.")
 
-        adb(serial, "push", patched_local, "/data/local/tmp/magisk_work/boot_magisk.img")
-        root_shell(serial, "dd if=/data/local/tmp/magisk_work/boot_magisk.img of=/dev/block/by-name/boot bs=4096 conv=fsync && sync")
+        boot_start, _ = get_partition_geometry(serial, "boot")
+        adb(serial, "push", patched_local, "/sdcard/boot_magisk.img")
+        root_shell(serial, f"dd if=/sdcard/boot_magisk.img of=/dev/block/mmcblk0 bs=512 seek={boot_start} conv=notrunc && sync")
+        adb_shell(serial, "rm -f /sdcard/boot_magisk.img /data/local/tmp/magisk_work", check=False)
         adb_shell(serial, "rm -rf /data/local/tmp/magisk_work", check=False)
-        ok("Flashed boot_magisk.img to /dev/block/by-name/boot.")
+        ok("Flashed boot_magisk.img to boot partition.")
 
 
 def install_magisk_app(serial: str, dry_run: bool) -> None:
